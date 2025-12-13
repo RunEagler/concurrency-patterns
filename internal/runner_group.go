@@ -14,20 +14,20 @@ var (
 	ErrNotPrepared     = errors.New("runner group: not prepared")
 )
 
-// RunnerGroup manages multiple goroutines safely with proper lifecycle management.
-// Each goroutine is managed by its own Runner instance.
+// RunnerGroup is a non-thread-safe version that manages multiple goroutines
+// with proper lifecycle management. Each goroutine is managed by its own Runner instance.
+// This version does not use mutexes and is NOT safe for concurrent access.
+// Use this only when you can guarantee single-threaded access or external synchronization.
 type RunnerGroup struct {
-	stateMu     sync.Mutex
 	ctx         context.Context
 	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	wg          *sync.WaitGroup
 	runners     []*Runner
 	size        int
 	prepared    bool
 	started     bool
 	startSignal chan struct{}
 	errors      []error
-	errorsMu    sync.Mutex
 }
 
 // NewGroup creates a new RunnerGroup with the specified number of workers.
@@ -44,7 +44,7 @@ func NewGroup(ctx context.Context, size int) *RunnerGroup {
 		size:    size,
 		runners: make([]*Runner, size),
 		errors:  make([]error, 0),
-		wg:      sync.WaitGroup{},
+		wg:      &sync.WaitGroup{},
 	}
 }
 
@@ -52,38 +52,25 @@ func NewGroup(ctx context.Context, size int) *RunnerGroup {
 // Each worker's goroutine is started but waits for Start() to be called before executing the function.
 // The function receives the worker index and a context.
 // Returns an error if the group is already prepared.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) Prepare(fn func(ctx context.Context, workerID int) error) error {
-	rg.stateMu.Lock()
 	if rg.prepared {
-		rg.stateMu.Unlock()
 		return ErrAlreadyPrepared
 	}
-	rg.stateMu.Unlock()
 
-	rg.errorsMu.Lock()
 	rg.errors = make([]error, 0)
-	rg.errorsMu.Unlock()
-
-	rg.stateMu.Lock()
 	rg.startSignal = make(chan struct{})
-	rg.stateMu.Unlock()
 
 	// Create and start a runner for each worker (in waiting state)
 	for i := 0; i < rg.size; i++ {
-		runner := NewRunner(rg.ctx)
-		runner.SetWaitGroup(&rg.wg)
-
-		rg.stateMu.Lock()
+		runner := NewRunner(rg.ctx, rg.wg)
 		rg.runners[i] = runner
-		rg.stateMu.Unlock()
 
 		// Capture loop variable
 		workerID := i + 1
 		err := runner.Start(func(ctx context.Context) error {
 			// Wait for start signal
-			rg.stateMu.Lock()
 			startSignal := rg.startSignal
-			rg.stateMu.Unlock()
 
 			select {
 			case <-startSignal:
@@ -96,19 +83,15 @@ func (rg *RunnerGroup) Prepare(fn func(ctx context.Context, workerID int) error)
 
 		if err != nil {
 			// If we fail to start, stop all previously started runners
-			rg.stateMu.Lock()
 			for j := 0; j < i; j++ {
 				rg.runners[j].Stop()
 			}
 			rg.prepared = false
-			rg.stateMu.Unlock()
 			return fmt.Errorf("failed to prepare worker %d: %w", i, err)
 		}
 	}
 
-	rg.stateMu.Lock()
 	rg.prepared = true
-	rg.stateMu.Unlock()
 
 	return nil
 }
@@ -116,16 +99,14 @@ func (rg *RunnerGroup) Prepare(fn func(ctx context.Context, workerID int) error)
 // Start signals all prepared workers to begin execution simultaneously.
 // Returns ErrNotPrepared if Prepare() hasn't been called yet.
 // This method is idempotent - calling it multiple times has no effect after the first call.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) Start() error {
-	rg.stateMu.Lock()
-	defer rg.stateMu.Unlock()
-
 	if !rg.prepared {
 		return ErrNotPrepared
 	}
 
 	if rg.started {
-		return nil // Already started, idempotent
+		return ErrAlreadyRunning
 	}
 
 	rg.started = true
@@ -142,49 +123,58 @@ func (rg *RunnerGroup) Stop() {
 }
 
 // Wait blocks until all workers finish execution.
-// Returns the first error encountered, or nil if all workers completed successfully.
-// All errors can be retrieved using Errors() method.
-// Can be called after Prepare() even if Start() hasn't been called (for shutdown before start).
 func (rg *RunnerGroup) Wait() {
-	rg.stateMu.Lock()
-	started := rg.started
-	rg.stateMu.Unlock()
-
-	if !started {
-		return
-	}
-
 	rg.wg.Wait()
-
-	rg.stateMu.Lock()
-	rg.started = false
-	rg.prepared = false
-	rg.stateMu.Unlock()
 }
 
 // StopAndWait stops all workers and waits for them to finish.
-// Returns the first error encountered during execution.
 func (rg *RunnerGroup) StopAndWait() {
 	rg.Stop()
 	rg.Wait()
 }
 
 // IsRunning returns true if the group is currently running.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) IsRunning() bool {
-	rg.stateMu.Lock()
-	defer rg.stateMu.Unlock()
 	return rg.started
 }
 
 // Errors returns all errors that occurred during execution.
 // Each error is prefixed with the worker ID that generated it.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) Errors() []error {
-	rg.errorsMu.Lock()
-	defer rg.errorsMu.Unlock()
-	// Return a copy to avoid race conditions
-	errs := make([]error, len(rg.errors))
-	copy(errs, rg.errors)
+	return rg.errors
+}
+
+// CollectErrors collects and returns all errors from completed workers.
+// Should be called after Wait() completes.
+// Each error is prefixed with the worker ID that generated it.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
+func (rg *RunnerGroup) CollectErrors() []error {
+	var errs []error
+	for i, runner := range rg.runners {
+		if runner != nil && runner.Err() != nil {
+			errs = append(errs, fmt.Errorf("worker %d: %w", i+1, runner.Err()))
+		}
+	}
 	return errs
+}
+
+// Reset resets the group to allow reuse.
+// Must be called after Wait() if you want to reuse the group.
+// This clears all internal state including runners and errors.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
+func (rg *RunnerGroup) Reset() {
+	// 新しいcontextを作成
+	if rg.cancel != nil {
+		rg.cancel()
+	}
+	rg.ctx, rg.cancel = context.WithCancel(rg.ctx)
+	rg.started = false
+	rg.prepared = false
+	rg.runners = make([]*Runner, rg.size)
+	rg.wg = &sync.WaitGroup{}
+	rg.errors = make([]error, 0)
 }
 
 // Size returns the number of workers in the group.
@@ -199,30 +189,24 @@ func (rg *RunnerGroup) Context() context.Context {
 
 // GetRunner returns the runner at the specified index.
 // Returns nil if the index is out of bounds or the group hasn't started.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) GetRunner(index int) *Runner {
 	if index < 0 || index >= rg.size {
 		return nil
 	}
 
-	rg.stateMu.Lock()
-	defer rg.stateMu.Unlock()
 	return rg.runners[index]
 }
 
 // RunningCount returns the number of workers currently running.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) RunningCount() int {
-	rg.stateMu.Lock()
-	started := rg.started
-	runners := make([]*Runner, len(rg.runners))
-	copy(runners, rg.runners)
-	rg.stateMu.Unlock()
-
-	if !started {
+	if !rg.IsRunning() {
 		return 0
 	}
 
 	count := 0
-	for _, runner := range runners {
+	for _, runner := range rg.runners {
 		if runner != nil && runner.IsRunning() {
 			count++
 		}
@@ -230,40 +214,40 @@ func (rg *RunnerGroup) RunningCount() int {
 	return count
 }
 
+// IsDone returns true if the group was started and all workers have finished.
+// Returns false if the group was never started or is currently running.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) IsDone() bool {
-	return rg.RunningCount() == 0
+	if !rg.prepared || !rg.started {
+		return false
+	}
+
+	// Check if all runners have finished
+	for _, runner := range rg.runners {
+		if runner != nil && runner.IsRunning() {
+			return false
+		}
+	}
+	return true
 }
 
 // Shutdown shuts down workers sequentially in order (0 to size-1).
 // Each worker is given the specified timeout to complete after being stopped.
 // If a worker exceeds the timeout, an error is recorded and the next worker is shut down.
-// Returns the first error encountered, or nil if all workers shut down successfully.
 // All errors can be retrieved using the Errors() method.
+// Call Reset() after Shutdown() if you want to reuse the group.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (rg *RunnerGroup) Shutdown(timeout time.Duration) {
-	rg.stateMu.Lock()
-	started := rg.started
-	runners := make([]*Runner, len(rg.runners))
-	copy(runners, rg.runners)
-	rg.stateMu.Unlock()
-
-	if !started {
+	if !rg.IsRunning() {
 		return
 	}
 
-	for i, runner := range runners {
+	for i, runner := range rg.runners {
 		if runner != nil {
 			// Shutdown this runner with timeout
 			if err := runner.Shutdown(timeout); err != nil {
-				rg.errorsMu.Lock()
 				rg.errors = append(rg.errors, fmt.Errorf("worker %d: %w", i, err))
-				rg.errorsMu.Unlock()
 			}
 		}
 	}
-
-	rg.stateMu.Lock()
-	rg.started = false
-	rg.stateMu.Unlock()
-
-	return
 }
