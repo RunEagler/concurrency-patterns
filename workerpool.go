@@ -9,24 +9,31 @@ import (
 	"concurrency-patterns/internal"
 )
 
-// WorkerPool manages a pool of workers using runners
+// WorkerPool manages a pool of workers using runners.
+// This is NOT thread-safe and should only be accessed from a single goroutine.
+// Worker goroutines run internally but the public methods (Start, Stop, Submit, etc.)
+// must be called from a single controlling goroutine.
 type WorkerPool[T any] struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        *sync.WaitGroup
 	workers   []*internal.Runner
 	jobs      chan T
-	processFn func(context.Context, T) error
+	processFn func(ctx context.Context, workerID int, job T) error
 	size      int
 	started   bool
-	mu        sync.Mutex
+	stopped   bool
 
 	OnError   func(error)
 	OnSuccess func()
 }
 
+const (
+	defaultSubmitTimeout = 5 * time.Second
+)
+
 // NewWorkerPool creates a new worker pool with the specified number of workers
-func NewWorkerPool[T any](ctx context.Context, size int, processFn func(context.Context, T) error) *WorkerPool[T] {
+func NewWorkerPool[T any](ctx context.Context, size int, processFn func(ctx context.Context, workerID int, job T) error) *WorkerPool[T] {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -53,11 +60,9 @@ func (wp *WorkerPool[T]) SetOnSuccess(f func()) {
 	wp.OnSuccess = f
 }
 
-// Start starts all workers in the pool
+// Start starts all workers in the pool.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (wp *WorkerPool[T]) Start() error {
-	wp.mu.Lock()
-	defer wp.mu.Unlock()
-
 	if wp.started {
 		return fmt.Errorf("worker pool already started")
 	}
@@ -93,7 +98,7 @@ func (wp *WorkerPool[T]) workerLoop(ctx context.Context, workerID int) error {
 			}
 
 			// Process the job
-			err := wp.processFn(ctx, job)
+			err := wp.processFn(ctx, workerID, job)
 			if err != nil {
 				if wp.OnError != nil {
 					wp.OnError(err)
@@ -107,32 +112,48 @@ func (wp *WorkerPool[T]) workerLoop(ctx context.Context, workerID int) error {
 	}
 }
 
-// Submit submits a job to the worker pool and returns the result
-func (wp *WorkerPool[T]) Submit(input T) {
+// Submit submits a job to the worker pool.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
+func (wp *WorkerPool[T]) Submit(input T) error {
+	if !wp.started {
+		return fmt.Errorf("worker pool not started")
+	}
 
+	if wp.stopped {
+		return fmt.Errorf("worker pool is stopped")
+	}
+
+	timer := time.NewTimer(defaultSubmitTimeout)
+	defer timer.Stop()
 	select {
 	case <-wp.ctx.Done():
-		return
+		return wp.ctx.Err()
 	case wp.jobs <- input:
-		// Job submitted successfully, wait for result
+		// Job submitted successfully
+	case <-timer.C:
+		return fmt.Errorf("submit timeout")
 	}
 
-	return
+	return nil
 }
 
-// Stop stops all workers gracefully
+// Stop stops all workers gracefully.
+// WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (wp *WorkerPool[T]) Stop() {
-	wp.mu.Lock()
-	defer wp.mu.Unlock()
-
-	if !wp.started {
+	if !wp.started || wp.stopped {
 		return
 	}
+
+	// Set stopped flag before closing the channel to prevent new submissions
+	wp.stopped = true
+
+	// Cancel the pool context to signal all workers to stop
+	wp.cancel()
 
 	// Close jobs channel to signal workers to finish current work
 	close(wp.jobs)
 
-	// Stop all runners
+	// Stop all runners (they should already be stopping due to context cancellation)
 	for _, runner := range wp.workers {
 		if runner != nil {
 			runner.Stop()
@@ -141,40 +162,32 @@ func (wp *WorkerPool[T]) Stop() {
 }
 
 // Wait waits for all workers to finish
-func (wp *WorkerPool[T]) Wait() error {
+func (wp *WorkerPool[T]) Wait() {
 	wp.wg.Wait()
-
-	// Check if any worker encountered an error
-	for i, runner := range wp.workers {
-		if err := runner.Err(); err != nil {
-			return fmt.Errorf("worker %d error: %w", i, err)
-		}
-	}
-
-	return nil
 }
 
 // StopAndWait stops all workers and waits for them to finish
-func (wp *WorkerPool[T]) StopAndWait() error {
+func (wp *WorkerPool[T]) StopAndWait() {
 	wp.Stop()
-	return wp.Wait()
+	wp.Wait()
 }
 
 // Shutdown gracefully shuts down the worker pool with a timeout
 func (wp *WorkerPool[T]) Shutdown(timeout time.Duration) error {
 	wp.Stop()
 
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		done <- wp.Wait()
+		wp.Wait()
+		close(done)
 	}()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	select {
-	case err := <-done:
-		return err
+	case <-done:
+		return nil
 	case <-timer.C:
 		return fmt.Errorf("shutdown timeout after %v", timeout)
 	}
