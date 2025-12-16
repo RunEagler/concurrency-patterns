@@ -4,25 +4,26 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"concurrency-patterns/internal"
 )
 
 // WorkerPool manages a pool of workers using runners.
-// This is NOT thread-safe and should only be accessed from a single goroutine.
-// Worker goroutines run internally but the public methods (Start, Stop, Submit, etc.)
-// must be called from a single controlling goroutine.
+// The Submit method is thread-safe and can be called from multiple goroutines.
+// Start and Stop methods should be called from a single controlling goroutine.
 type WorkerPool[T any] struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        *sync.WaitGroup
+	mu        sync.RWMutex
 	workers   []*internal.Runner
 	jobs      chan T
 	processFn func(ctx context.Context, workerID int, job T) error
 	size      int
-	started   bool
-	stopped   bool
+	started   atomic.Bool
+	stopped   atomic.Bool
 
 	OnError   func(error)
 	OnSuccess func()
@@ -63,7 +64,10 @@ func (wp *WorkerPool[T]) SetOnSuccess(f func()) {
 // Start starts all workers in the pool.
 // WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (wp *WorkerPool[T]) Start() error {
-	if wp.started {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+
+	if wp.started.Load() {
 		return fmt.Errorf("worker pool already started")
 	}
 
@@ -81,7 +85,7 @@ func (wp *WorkerPool[T]) Start() error {
 		}
 	}
 
-	wp.started = true
+	wp.started.Store(true)
 	return nil
 }
 
@@ -113,13 +117,14 @@ func (wp *WorkerPool[T]) workerLoop(ctx context.Context, workerID int) error {
 }
 
 // Submit submits a job to the worker pool.
-// WARNING: This method is NOT thread-safe. Do not call concurrently.
+// This method is thread-safe and can be called from multiple goroutines.
 func (wp *WorkerPool[T]) Submit(input T) error {
-	if !wp.started {
+	// Check state without holding the lock for the channel send
+	if !wp.started.Load() {
 		return fmt.Errorf("worker pool not started")
 	}
 
-	if wp.stopped {
+	if wp.stopped.Load() {
 		return fmt.Errorf("worker pool is stopped")
 	}
 
@@ -130,22 +135,24 @@ func (wp *WorkerPool[T]) Submit(input T) error {
 		return wp.ctx.Err()
 	case wp.jobs <- input:
 		// Job submitted successfully
+		return nil
 	case <-timer.C:
 		return fmt.Errorf("submit timeout")
 	}
-
-	return nil
 }
 
 // Stop stops all workers gracefully.
 // WARNING: This method is NOT thread-safe. Do not call concurrently.
 func (wp *WorkerPool[T]) Stop() {
-	if !wp.started || wp.stopped {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+
+	if !wp.started.Load() || wp.stopped.Load() {
 		return
 	}
 
 	// Set stopped flag before closing the channel to prevent new submissions
-	wp.stopped = true
+	wp.stopped.Store(true)
 
 	// Cancel the pool context to signal all workers to stop
 	wp.cancel()

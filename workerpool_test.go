@@ -24,8 +24,8 @@ func TestNewWorkerPool(t *testing.T) {
 
 	require.NotNil(t, pool)
 	assert.Equal(t, 3, pool.Size())
-	assert.False(t, pool.started)
-	assert.False(t, pool.stopped)
+	assert.False(t, pool.started.Load())
+	assert.False(t, pool.stopped.Load())
 }
 
 func TestNewWorkerPoolWithNilContext(t *testing.T) {
@@ -50,7 +50,7 @@ func TestWorkerPoolStartAndStop(t *testing.T) {
 	// Start the pool
 	err := pool.Start()
 	require.NoError(t, err)
-	assert.True(t, pool.started)
+	assert.True(t, pool.started.Load())
 
 	// Try to start again - should fail
 	err = pool.Start()
@@ -58,7 +58,7 @@ func TestWorkerPoolStartAndStop(t *testing.T) {
 
 	// Stop the pool
 	pool.Stop()
-	assert.True(t, pool.stopped)
+	assert.True(t, pool.stopped.Load())
 
 	// Wait for workers to finish
 	pool.Wait()
@@ -400,9 +400,6 @@ func TestWorkerPoolWorkerIDs(t *testing.T) {
 
 	pool.StopAndWait()
 
-	mu.Lock()
-	defer mu.Unlock()
-
 	assert.Equal(t, poolSize, len(workerIDs))
 
 	for i := 0; i < poolSize; i++ {
@@ -448,4 +445,133 @@ func TestWorkerPoolJobOrdering(t *testing.T) {
 	for i, job := range jobs {
 		assert.Equal(t, expectedJobs[i], job, "job at position %d", i)
 	}
+}
+
+func TestWorkerPoolConcurrentSubmit(t *testing.T) {
+	ctx := context.Background()
+	var processed atomic.Int32
+	jobCount := 100
+	goroutineCount := 10
+	done := make(chan struct{})
+
+	processFn := func(ctx context.Context, workerID int, job int) error {
+		if processed.Add(1) == int32(jobCount) {
+			close(done)
+		}
+		time.Sleep(1 * time.Millisecond)
+		return nil
+	}
+
+	pool := NewWorkerPool(ctx, 5, processFn)
+	err := pool.Start()
+	require.NoError(t, err)
+
+	// Submit jobs from multiple goroutines concurrently
+	var submitWg sync.WaitGroup
+	jobsPerGoroutine := jobCount / goroutineCount
+
+	for i := 0; i < goroutineCount; i++ {
+		submitWg.Add(1)
+		go func(start int) {
+			defer submitWg.Done()
+			for j := 0; j < jobsPerGoroutine; j++ {
+				err := pool.Submit(start + j)
+				assert.NoError(t, err)
+			}
+		}(i * jobsPerGoroutine)
+	}
+
+	// Wait for all submissions to complete
+	submitWg.Wait()
+
+	// Wait for all jobs to be processed
+	internal.WaitWithTimeout(t, done, 5*time.Second)
+
+	pool.StopAndWait()
+
+	assert.Equal(t, int32(jobCount), processed.Load())
+}
+
+func TestWorkerPoolConcurrentSubmitWithErrors(t *testing.T) {
+	ctx := context.Background()
+	var successCount atomic.Int32
+	var errorCount atomic.Int32
+	jobCount := 50
+	goroutineCount := 5
+
+	processFn := func(ctx context.Context, workerID int, job int) error {
+		time.Sleep(2 * time.Millisecond)
+		if job%2 == 0 {
+			return errors.New("even number error")
+		}
+		return nil
+	}
+
+	pool := NewWorkerPool(ctx, 3, processFn)
+	pool.SetOnSuccess(func() {
+		successCount.Add(1)
+	})
+	pool.SetOnError(func(err error) {
+		errorCount.Add(1)
+	})
+
+	pool.Start()
+
+	// Submit jobs from multiple goroutines
+	var submitWg sync.WaitGroup
+	jobsPerGoroutine := jobCount / goroutineCount
+
+	for i := 0; i < goroutineCount; i++ {
+		submitWg.Add(1)
+		go func(start int) {
+			defer submitWg.Done()
+			for j := 0; j < jobsPerGoroutine; j++ {
+				pool.Submit(start + j)
+			}
+		}(i * jobsPerGoroutine)
+	}
+
+	submitWg.Wait()
+
+	// Give time for all jobs to be processed
+	time.Sleep(200 * time.Millisecond)
+
+	pool.StopAndWait()
+
+	total := successCount.Load() + errorCount.Load()
+	assert.Equal(t, int32(jobCount), total)
+	assert.Greater(t, successCount.Load(), int32(0))
+	assert.Greater(t, errorCount.Load(), int32(0))
+}
+
+func TestWorkerPoolRaceCondition(t *testing.T) {
+	// This test is designed to catch race conditions when run with -race flag
+	ctx := context.Background()
+	var processed atomic.Int32
+
+	processFn := func(ctx context.Context, workerID int, job int) error {
+		processed.Add(1)
+		return nil
+	}
+
+	pool := NewWorkerPool(ctx, 4, processFn)
+	pool.Start()
+
+	// Spawn many goroutines submitting jobs concurrently
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				pool.Submit(id*10 + j)
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	time.Sleep(100 * time.Millisecond)
+	pool.StopAndWait()
+
+	assert.Equal(t, int32(200), processed.Load())
 }
